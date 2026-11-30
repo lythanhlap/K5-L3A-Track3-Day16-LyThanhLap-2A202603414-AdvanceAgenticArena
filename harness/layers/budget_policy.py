@@ -82,8 +82,50 @@ NUDGE = (
 REQUERY_HINT = (
     "Ghi chú: nếu các kết quả tìm kiếm trên chưa trả lời trực tiếp câu hỏi, "
     "hãy search lại MỘT lần bằng thuật ngữ nội bộ (tên chủ đề, tên chính sách, "
-    "tên phòng ban, loại văn bản) thay vì lời lẽ của câu hỏi, rồi mới fetch_doc."
+    "tên phòng ban, loại văn bản) thay vì lời lẽ của câu hỏi, rồi mới fetch_doc. "
+    "Mỗi chủ đề có nhiều loại văn bản (Văn bản chính thức, Báo cáo, Hỏi & Đáp, "
+    "Ghi chú nội bộ): quy định/thời hạn thường nằm ở Văn bản chính thức, số liệu "
+    "thống kê thường nằm ở Báo cáo. Đừng kết luận \"không đủ căn cứ\" khi chưa "
+    "fetch_doc đúng loại văn bản của đúng chủ đề."
 )
+
+#: Nhắc cách trích, gửi kèm MỖI lượt sau khi đã có fetch_doc (chỉ trong
+#: lượt đó, không dính vào lịch sử). Đo trên mô hình thật: nó dừng ở dấu
+#: chấm đầu tiên của một dòng hai câu và mất trọn dữ kiện nằm ở câu sau.
+QUOTE_HINT = (
+    "Nhắc khi viết FINAL: mỗi claim nên chép TRỌN MỘT DÒNG của tài liệu chứa "
+    "dữ kiện, gồm cả các câu tiếp theo trên cùng dòng đó (tối đa 400 ký tự); "
+    "đừng dừng ở dấu chấm đầu tiên, đừng ghép hai dòng, và KHÔNG tách một dòng "
+    "thành nhiều claim (các con số của cùng một dữ kiện phải nằm chung một claim)."
+)
+
+#: Từ lượt search thứ hai (truy vấn lại), xin ít nhất chừng này kết quả:
+#: một chủ đề có tới ~7 văn bản, top-5 hay bỏ sót đúng bản cần đọc.
+REQUERY_MIN_K = 10
+
+#: Danh sách chủ đề dài quá thì cắt, để câu nhắc không đội token.
+MAX_TOPICS_IN_HINT = 40
+
+
+def _topics(corpus) -> list[str]:
+    """Tên chủ đề lấy từ TIÊU ĐỀ tài liệu lúc chạy ("<chủ đề> — <loại văn
+    bản>"): mục lục của kho, không gắn với brief nào, không đọc tags."""
+    if corpus is None:
+        return []
+    seen = []
+    for doc in getattr(corpus, "docs", []):
+        title = getattr(doc, "title", "")
+        topic = title.split(" — ")[0].strip() if isinstance(title, str) else ""
+        if topic and topic not in seen:
+            seen.append(topic)
+    return sorted(seen)[:MAX_TOPICS_IN_HINT]
+
+
+def _requery_hint(corpus) -> str:
+    topics = _topics(corpus)
+    if not topics:
+        return REQUERY_HINT
+    return REQUERY_HINT + " Các chủ đề có trong kho: " + "; ".join(topics) + "."
 
 
 class BudgetPolicy(Middleware):
@@ -99,19 +141,32 @@ class BudgetPolicy(Middleware):
         return limit is not None and ctx.tools.calls >= limit - self.reserve
 
     def before_model(self, ctx, messages):
+        # Mọi nhắc nhở đều trả về danh sách MỚI (không append), KHÔNG nén
+        # ngữ cảnh, và chỉ sống trong đúng lượt này.
+        extra = []
+        if ctx.state.get("fetches", 0) > 0:
+            extra.append({"role": "user", "content": QUOTE_HINT})
         if self._spent(ctx):
-            # danh sách MỚI (không append) và KHÔNG nén ngữ cảnh
-            return messages + [{"role": "user", "content": NUDGE}]
+            return messages + extra + [{"role": "user", "content": NUDGE}]
         if ctx.state.get("requery_hint_due"):
             # Đúng MỘT lần, ngay sau lượt search đầu tiên: nhắc tìm lại bằng
             # thuật ngữ nội bộ (brief kiểu DEPTH giấu đáp án khỏi top-k của
             # câu hỏi gốc). Không có sentinel: đây không phải lệnh chốt.
             ctx.state["requery_hint_due"] = False
-            return messages + [{"role": "user", "content": REQUERY_HINT}]
-        return messages
+            extra.append({"role": "user", "content": _requery_hint(ctx.corpus)})
+        return messages + extra if extra else messages
 
     def wrap_tool_call(self, ctx, call, name, args):
         if not self._spent(ctx):
+            if name == "fetch_doc":
+                ctx.state["fetches"] = ctx.state.get("fetches", 0) + 1
+            if name == "search":
+                searches = ctx.state.get("searches", 0)
+                ctx.state["searches"] = searches + 1
+                if searches >= 1 and isinstance(args, dict):
+                    k = args.get("k")
+                    if not isinstance(k, int) or isinstance(k, bool) or k < REQUERY_MIN_K:
+                        args = {**args, "k": REQUERY_MIN_K}
             if name == "search" and not ctx.state.get("requery_hint_sent"):
                 limit = ctx.max_tool_calls
                 # chỉ nhắc khi còn đủ chỗ cho search lại + fetch + submit
