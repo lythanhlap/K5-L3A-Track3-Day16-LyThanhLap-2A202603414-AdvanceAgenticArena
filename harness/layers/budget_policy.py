@@ -77,6 +77,14 @@ NUDGE = (
     f"không gọi thêm công cụ nào nữa. {FINALIZE_SENTINEL}"
 )
 
+#: Gợi ý truy vấn lại — KHÔNG chứa sentinel và không chứa dấu mốc lỗi nào
+#: trong `DEGRADED_MARKERS`, nên MockModel đi tiếp đúng kế hoạch của nó.
+REQUERY_HINT = (
+    "Ghi chú: nếu các kết quả tìm kiếm trên chưa trả lời trực tiếp câu hỏi, "
+    "hãy search lại MỘT lần bằng thuật ngữ nội bộ (tên chủ đề, tên chính sách, "
+    "tên phòng ban, loại văn bản) thay vì lời lẽ của câu hỏi, rồi mới fetch_doc."
+)
+
 
 class BudgetPolicy(Middleware):
     """Ép mô hình chốt FINAL ngay khi ngân sách công cụ đã tiêu hết."""
@@ -91,13 +99,25 @@ class BudgetPolicy(Middleware):
         return limit is not None and ctx.tools.calls >= limit - self.reserve
 
     def before_model(self, ctx, messages):
-        if not self._spent(ctx):
-            return messages
-        # danh sách MỚI (không append) và KHÔNG nén ngữ cảnh
-        return messages + [{"role": "user", "content": NUDGE}]
+        if self._spent(ctx):
+            # danh sách MỚI (không append) và KHÔNG nén ngữ cảnh
+            return messages + [{"role": "user", "content": NUDGE}]
+        if ctx.state.get("requery_hint_due"):
+            # Đúng MỘT lần, ngay sau lượt search đầu tiên: nhắc tìm lại bằng
+            # thuật ngữ nội bộ (brief kiểu DEPTH giấu đáp án khỏi top-k của
+            # câu hỏi gốc). Không có sentinel: đây không phải lệnh chốt.
+            ctx.state["requery_hint_due"] = False
+            return messages + [{"role": "user", "content": REQUERY_HINT}]
+        return messages
 
     def wrap_tool_call(self, ctx, call, name, args):
         if not self._spent(ctx):
+            if name == "search" and not ctx.state.get("requery_hint_sent"):
+                limit = ctx.max_tool_calls
+                # chỉ nhắc khi còn đủ chỗ cho search lại + fetch + submit
+                if limit is None or limit - ctx.tools.calls >= 4:
+                    ctx.state["requery_hint_sent"] = True
+                    ctx.state["requery_hint_due"] = True
             return call(name, args)
         ctx.state["budget_blocked"] = ctx.state.get("budget_blocked", 0) + 1
         return ToolResult(

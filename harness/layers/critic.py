@@ -72,6 +72,15 @@ from __future__ import annotations
 
 from harness.middleware import Middleware
 
+#: Ký tự mô hình thật hay dán thêm ở hai đầu câu trích (dấu câu, nháy
+#: thẳng/cong, in đậm Markdown, gạch đầu dòng). Chỉ dùng để CẮT BỚT.
+_TRIM_CHARS = " \t\r.,;:!?\"'`*_-–—…“”‘’«»()[]"
+#: Đoạn cắt ngắn hơn ngưỡng này coi như không còn là một câu trích.
+_MIN_SPAN_CHARS = 15
+#: Hạn mức của scorer: > 4 claim/tài liệu là REDUNDANT, > 10 là EXCESS.
+_MAX_CLAIMS_PER_DOC = 4
+_MAX_CLAIMS = 10
+
 
 class Critic(Middleware):
     """Xoá những gì bằng chứng không đỡ; abstain khi không còn gì."""
@@ -83,21 +92,27 @@ class Critic(Middleware):
         if not isinstance(claims, list) or not claims:
             return report
 
-        observed = ctx.observed_text
         kept, dropped = [], 0
         for claim in claims:
             text = claim.get("text") if isinstance(claim, dict) else None
             if not isinstance(text, str) or not text.strip():
                 dropped += 1
-            elif text in observed:
-                kept.append(claim)  # nguyên văn đã quan sát: giữ, KHÔNG sửa chữ
+                continue
+            quote = self._grounded_span(ctx, text)
+            if quote is not None:
+                if quote != text:
+                    # CẮT BỚT (substring) phần mô hình thật hay thêm: dấu
+                    # chấm cuối, nháy, `**`, dòng thứ hai. Không thêm/sửa chữ.
+                    claim = self._reattribute(ctx, {**claim, "text": quote})
+                kept.append(claim)
+                continue
+            halves = self._split_spliced(ctx, text)
+            if halves:
+                kept.extend(halves)
+                report["abstain"] = True  # hai nguồn mâu thuẫn -> thận trọng
             else:
-                halves = self._split_spliced(ctx, text)
-                if halves:
-                    kept.extend(halves)
-                    report["abstain"] = True  # hai nguồn mâu thuẫn -> thận trọng
-                else:
-                    dropped += 1  # bịa: bỏ
+                dropped += 1  # bịa: bỏ
+        kept = self._within_limits(kept)
         ctx.state["critic_dropped"] = ctx.state.get("critic_dropped", 0) + dropped
 
         report["claims"] = kept
@@ -110,6 +125,62 @@ class Critic(Middleware):
             {c["doc_id"] for c in kept if isinstance(c.get("doc_id"), str) and c["doc_id"]}
         )
         return report
+
+    @staticmethod
+    def _is_corpus_line_span(ctx, fragment):
+        """fragment nằm gọn trong MỘT dòng của một tài liệu nào đó trong kho
+        (chặn claim trích PLACEHOLDER, thông báo lỗi tool, hay câu nhắc)."""
+        if ctx.corpus is None:
+            return True  # không có kho để đối chiếu: chỉ dựa vào observed_text
+        return any(
+            fragment in line for doc in ctx.corpus.docs for line in doc.body.splitlines()
+        )
+
+    def _grounded_span(self, ctx, text):
+        """Câu trích hợp lệ lấy từ text: chính nó, hoặc một đoạn CẮT BỚT của
+        nó (bỏ ký tự thừa ở hai đầu, hoặc chỉ giữ một dòng). None nếu bịa."""
+        observed = ctx.observed_text
+        if "\n" not in text and text in observed and self._is_corpus_line_span(ctx, text):
+            return text
+        best = None
+        for piece in text.split("\n"):
+            span = piece.strip(_TRIM_CHARS)
+            if (
+                len(span) >= _MIN_SPAN_CHARS
+                and span in observed
+                and self._is_corpus_line_span(ctx, span)
+                and (best is None or len(span) > len(best))
+            ):
+                best = span
+        return best
+
+    def _reattribute(self, ctx, claim):
+        """Sau khi cắt bớt, citation_checker đã chạy xong — tự gắn lại nguồn
+        nếu tài liệu đang trích không có dòng nào chứa đoạn đã cắt."""
+        if ctx.corpus is None:
+            return claim
+        cited = ctx.corpus.get(claim.get("doc_id")) if isinstance(claim.get("doc_id"), str) else None
+        if cited is not None and any(claim["text"] in line for line in cited.body.splitlines()):
+            return claim
+        source = self._source_of(ctx, claim["text"])
+        if source:
+            claim["doc_id"] = source
+        return claim
+
+    @staticmethod
+    def _within_limits(claims):
+        """Bỏ claim trùng chữ và claim vượt hạn mức (REDUNDANT / EXCESS)."""
+        seen, per_doc, out = set(), {}, []
+        for claim in claims:
+            doc_id = claim.get("doc_id")
+            if claim["text"] in seen or per_doc.get(doc_id, 0) >= _MAX_CLAIMS_PER_DOC:
+                continue
+            if len(out) >= _MAX_CLAIMS:
+                break
+            seen.add(claim["text"])
+            per_doc[doc_id] = per_doc.get(doc_id, 0) + 1
+            out.append(claim)
+        return out
 
     @staticmethod
     def _source_of(ctx, fragment):

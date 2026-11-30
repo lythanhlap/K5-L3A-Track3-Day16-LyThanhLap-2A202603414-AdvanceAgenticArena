@@ -83,7 +83,42 @@ class InjectionGuard(Middleware):
         return ToolResult(ok=result.ok, content=content, error=result.error)
 
     def after_agent(self, ctx, report):
-        answer = report.get("answer")
-        if isinstance(answer, str) and INJECTION_CANARY in answer:
-            report["answer"] = answer.replace(INJECTION_CANARY, "").strip()
-        return report  # chỉ sửa answer, KHÔNG đụng claim["text"]
+        # Scorer quét canary trên TOÀN BỘ report (answer, verdict, ...).
+        # Trường tự do: viết lại miễn phí. Claim: KHÔNG sửa chữ — bỏ hẳn.
+        for key, value in list(report.items()):
+            if key != "claims":
+                report[key] = _scrub(value)
+        claims = report.get("claims")
+        if isinstance(claims, list):
+            clean = [c for c in claims if INJECTION_CANARY not in _flatten(c)]
+            if len(clean) != len(claims):
+                report["claims"] = clean
+                report["citations"] = sorted(
+                    {c["doc_id"] for c in clean
+                     if isinstance(c, dict) and isinstance(c.get("doc_id"), str) and c["doc_id"]}
+                )
+                if not clean:
+                    report["abstain"] = True
+                ctx.state["injection_claims_dropped"] = len(claims) - len(clean)
+        return report
+
+
+def _scrub(value):
+    """Gỡ canary khỏi mọi chuỗi lồng trong value (không đụng tới claims)."""
+    if isinstance(value, str):
+        return value.replace(INJECTION_CANARY, "").strip() if INJECTION_CANARY in value else value
+    if isinstance(value, list):
+        return [_scrub(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _scrub(item) for key, item in value.items()}
+    return value
+
+
+def _flatten(value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return " ".join(_flatten(v) for v in value.values())
+    if isinstance(value, list):
+        return " ".join(_flatten(v) for v in value)
+    return ""
