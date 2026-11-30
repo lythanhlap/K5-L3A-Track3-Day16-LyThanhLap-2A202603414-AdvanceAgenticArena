@@ -68,16 +68,31 @@ class CitationChecker(Middleware):
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims or ctx.corpus is None:
+            return report
+
+        observed = ctx.observed_text
+        sources = {
+            doc.doc_id: doc.body.splitlines()
+            for doc in ctx.corpus.docs
+            if doc.body and doc.body in observed
+        }
+        citations = set()
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            quote = claim.get("text")
+            doc_id = claim.get("doc_id")
+            if isinstance(quote, str) and quote.strip():
+                cited = ctx.corpus.get(doc_id) if isinstance(doc_id, str) else None
+                if cited is None or not any(quote in line for line in cited.body.splitlines()):
+                    for source_id, lines in sources.items():
+                        if any(quote in line for line in lines):
+                            claim["doc_id"] = doc_id = source_id
+                            break
+            if isinstance(doc_id, str) and doc_id:
+                citations.add(doc_id)
+
+        report["citations"] = sorted(citations)
+        return report

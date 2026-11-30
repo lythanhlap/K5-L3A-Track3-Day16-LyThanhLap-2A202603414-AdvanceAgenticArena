@@ -1,0 +1,2 @@
+# The lab verifies these files by hashing the exact bytes from Git.
+/arena/*.py text eol=lf

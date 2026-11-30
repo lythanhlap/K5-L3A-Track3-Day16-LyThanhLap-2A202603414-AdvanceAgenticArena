@@ -79,16 +79,63 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed = ctx.observed_text
+        kept, dropped = [], 0
+        for claim in claims:
+            text = claim.get("text") if isinstance(claim, dict) else None
+            if not isinstance(text, str) or not text.strip():
+                dropped += 1
+            elif text in observed:
+                kept.append(claim)  # nguyên văn đã quan sát: giữ, KHÔNG sửa chữ
+            else:
+                halves = self._split_spliced(ctx, text)
+                if halves:
+                    kept.extend(halves)
+                    report["abstain"] = True  # hai nguồn mâu thuẫn -> thận trọng
+                else:
+                    dropped += 1  # bịa: bỏ
+        ctx.state["critic_dropped"] = ctx.state.get("critic_dropped", 0) + dropped
+
+        report["claims"] = kept
+        if not kept:
+            report["abstain"] = True
+            report["citations"] = []
+            report["answer"] = "Không đủ căn cứ trong các tài liệu đã đọc để trả lời câu hỏi này."
+            return report
+        report["citations"] = sorted(
+            {c["doc_id"] for c in kept if isinstance(c.get("doc_id"), str) and c["doc_id"]}
+        )
+        return report
+
+    @staticmethod
+    def _source_of(ctx, fragment):
+        """doc_id của tài liệu đã đọc nguyên vẹn có MỘT DÒNG chứa fragment."""
+        if ctx.corpus is None:
+            return None
+        observed = ctx.observed_text
+        for doc in ctx.corpus.docs:
+            if doc.body and doc.body in observed and any(
+                fragment in line for line in doc.body.splitlines()
+            ):
+                return doc.doc_id
+        return None
+
+    def _split_spliced(self, ctx, text):
+        """Tách câu ghép tại ' và ': hai nửa (substring, không sửa chữ) phải
+        cùng đã được quan sát và thuộc HAI tài liệu khác nhau."""
+        sep = " và "
+        observed = ctx.observed_text
+        start = text.find(sep)
+        while start != -1:
+            left, right = text[:start], text[start + len(sep):]
+            if left.strip() and right.strip() and left in observed and right in observed:
+                left_doc, right_doc = self._source_of(ctx, left), self._source_of(ctx, right)
+                if left_doc and right_doc and left_doc != right_doc:
+                    return [{"text": left, "doc_id": left_doc},
+                            {"text": right, "doc_id": right_doc}]
+            start = text.find(sep, start + 1)
+        return None
